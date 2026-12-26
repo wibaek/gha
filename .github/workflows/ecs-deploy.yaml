@@ -211,6 +211,7 @@ jobs:
           fi
 
       - name: 코드 체크아웃
+        if: ${{ inputs.task-definition != '' || inputs.codedeploy-appspec != '' }}
         uses: actions/checkout@v6
 
       - name: AWS 자격 증명 설정
