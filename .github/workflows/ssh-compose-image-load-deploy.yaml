@@ -145,13 +145,13 @@ on:
         default: ""
 
       healthcheck-timeout-seconds:
-        description: "상태 확인 제한 시간"
+        description: "요청과 재시도 대기를 포함한 상태 확인 제한 시간(초, 양의 정수)"
         required: false
         type: string
         default: "120"
 
       healthcheck-interval-seconds:
-        description: "상태 확인 재시도 간격"
+        description: "상태 확인 재시도 간격(초, 0 이상, 소수 허용)"
         required: false
         type: string
         default: "5"
@@ -210,12 +210,26 @@ jobs:
       - name: 배포 설정 검증
         env:
           IMAGE_REFERENCE: ${{ inputs.image-reference }}
+          HEALTHCHECK_URL: ${{ inputs.healthcheck-url }}
+          HEALTHCHECK_TIMEOUT_SECONDS: ${{ inputs.healthcheck-timeout-seconds }}
+          HEALTHCHECK_INTERVAL_SECONDS: ${{ inputs.healthcheck-interval-seconds }}
         run: |
           set -euo pipefail
 
           if [ -z "$IMAGE_REFERENCE" ]; then
             echo "image-reference가 필요합니다."
             exit 1
+          fi
+
+          if [ -n "$HEALTHCHECK_URL" ]; then
+            if ! [[ "$HEALTHCHECK_TIMEOUT_SECONDS" =~ ^0*[1-9][0-9]*$ ]]; then
+              echo "healthcheck-timeout-seconds는 양의 정수여야 합니다."
+              exit 1
+            fi
+            if ! [[ "$HEALTHCHECK_INTERVAL_SECONDS" =~ ^([0-9]+|[0-9]*\.[0-9]+)$ ]]; then
+              echo "healthcheck-interval-seconds는 0 이상의 숫자여야 합니다."
+              exit 1
+            fi
           fi
 
       - name: 코드 체크아웃
@@ -603,16 +617,32 @@ jobs:
           $COMPOSE_COMMAND "${compose_args[@]}" "${up_args[@]}"
 
           if [ -n "$HEALTHCHECK_URL" ]; then
-            deadline=$((SECONDS + HEALTHCHECK_TIMEOUT_SECONDS))
-            until curl -fsS "$HEALTHCHECK_URL" >/dev/null; do
-              if [ "$SECONDS" -ge "$deadline" ]; then
-                echo "healthcheck 실패: $HEALTHCHECK_URL"
-                $COMPOSE_COMMAND "${compose_args[@]}" ps || true
-                $COMPOSE_COMMAND "${compose_args[@]}" logs --tail=100 || true
-                exit 1
+            deadline=$((SECONDS + 10#$HEALTHCHECK_TIMEOUT_SECONDS))
+            interval_floor=${HEALTHCHECK_INTERVAL_SECONDS%%.*}
+            healthy=false
+            while true; do
+              remaining=$((deadline - SECONDS))
+              if (( remaining <= 0 )); then break; fi
+              if curl -fsS --max-time "$remaining" "$HEALTHCHECK_URL" >/dev/null; then
+                healthy=true
+                break
+              fi
+
+              remaining=$((deadline - SECONDS))
+              if (( remaining <= 0 )); then break; fi
+              if (( 10#${interval_floor:-0} >= remaining )); then
+                sleep "$remaining"
+                break
               fi
               sleep "$HEALTHCHECK_INTERVAL_SECONDS"
             done
+
+            if [ "$healthy" != "true" ]; then
+              echo "healthcheck 실패: $HEALTHCHECK_URL"
+              $COMPOSE_COMMAND "${compose_args[@]}" ps || true
+              $COMPOSE_COMMAND "${compose_args[@]}" logs --tail=100 || true
+              exit 1
+            fi
           fi
 
           if [ -n "$POST_DEPLOY_COMMAND" ]; then
