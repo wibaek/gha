@@ -334,20 +334,20 @@ jobs:
           echo "reference=$local_image_reference" >> "$GITHUB_OUTPUT"
           echo "tag=$LOCAL_IMAGE_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: 배포 env 파일 준비
+      - name: 배포 파일 준비
         id: files
         env:
+          COMPOSE_SOURCE_FILE: ${{ inputs.compose-source-file }}
           IMAGE_REFERENCE: ${{ steps.local-image.outputs.reference }}
           IMAGE_TAG: ${{ steps.local-image.outputs.tag }}
           RUNTIME_ENV: ${{ secrets.RUNTIME_ENV }}
         run: |
           set -euo pipefail
 
-          deploy_tmp_dir="$RUNNER_TEMP/compose-image-load-deploy"
-          mkdir -p "$deploy_tmp_dir"
-
-          compose_env_file="$deploy_tmp_dir/compose.env"
-          runtime_env_file="$deploy_tmp_dir/app.env"
+          deploy_tmp_dir=$(mktemp -d "$RUNNER_TEMP/compose-image-load-deploy.XXXXXXXX")
+          cp -- "$COMPOSE_SOURCE_FILE" "$deploy_tmp_dir/.compose-upload.tmp"
+          compose_env_file="$deploy_tmp_dir/compose.env.tmp"
+          runtime_env_file="$deploy_tmp_dir/app.env.tmp"
 
           if [ -z "$RUNTIME_ENV" ]; then
             echo "RUNTIME_ENV secret이 비어 있습니다."
@@ -364,8 +364,7 @@ jobs:
 
           chmod 600 "$compose_env_file" "$runtime_env_file"
 
-          echo "compose-env-file=$compose_env_file" >> "$GITHUB_OUTPUT"
-          echo "runtime-env-file=$runtime_env_file" >> "$GITHUB_OUTPUT"
+          echo "upload-dir=$deploy_tmp_dir" >> "$GITHUB_OUTPUT"
 
       - name: 서버 project directory 준비
         env:
@@ -402,18 +401,29 @@ jobs:
 
           REMOTE
 
-      - name: 기존 배포 파일 백업
-        if: ${{ inputs.backup-active-files }}
+      - name: Compose 파일과 환경 파일 업로드
         env:
           SSH_HOST: ${{ inputs.host }}
           SSH_PORT: ${{ inputs.port }}
           SSH_USER: ${{ inputs.user }}
           PROJECT_DIRECTORY: ${{ inputs.project-directory }}
+          BACKUP_ACTIVE_FILES: ${{ inputs.backup-active-files }}
+          UPLOAD_DIR: ${{ steps.files.outputs.upload-dir }}
           COMPOSE_FILE: ${{ inputs.compose-file }}
         run: |
           set -euo pipefail
 
-          remote_env=$(printf 'PROJECT_DIRECTORY=%q COMPOSE_FILE=%q' \
+          scp -p \
+            -i ~/.ssh/deploy_key \
+            -P "$SSH_PORT" \
+            -o StrictHostKeyChecking=yes \
+            "$UPLOAD_DIR/.compose-upload.tmp" \
+            "$UPLOAD_DIR/compose.env.tmp" \
+            "$UPLOAD_DIR/app.env.tmp" \
+            "$SSH_USER@$SSH_HOST:$PROJECT_DIRECTORY/"
+
+          remote_env=$(printf 'BACKUP_ACTIVE_FILES=%q PROJECT_DIRECTORY=%q COMPOSE_FILE=%q' \
+            "$BACKUP_ACTIVE_FILES" \
             "$PROJECT_DIRECTORY" \
             "$COMPOSE_FILE")
 
@@ -431,87 +441,17 @@ jobs:
             COMPOSE_PATH="$PROJECT_DIRECTORY/$COMPOSE_FILE"
           fi
 
-          for path in "$COMPOSE_PATH" "$PROJECT_DIRECTORY/compose.env" "$PROJECT_DIRECTORY/app.env"; do
-            if [ -f "$path" ]; then
-              cp -p "$path" "$path.prev"
-            fi
-          done
-          REMOTE
+          chmod 600 "$PROJECT_DIRECTORY/compose.env.tmp" "$PROJECT_DIRECTORY/app.env.tmp"
 
-      - name: Compose 파일 업로드
-        env:
-          SSH_HOST: ${{ inputs.host }}
-          SSH_PORT: ${{ inputs.port }}
-          SSH_USER: ${{ inputs.user }}
-          PROJECT_DIRECTORY: ${{ inputs.project-directory }}
-          COMPOSE_SOURCE_FILE: ${{ inputs.compose-source-file }}
-          COMPOSE_FILE: ${{ inputs.compose-file }}
-        run: |
-          set -euo pipefail
-
-          scp \
-            -i ~/.ssh/deploy_key \
-            -P "$SSH_PORT" \
-            -o StrictHostKeyChecking=yes \
-            "$COMPOSE_SOURCE_FILE" \
-            "$SSH_USER@$SSH_HOST:$PROJECT_DIRECTORY/.compose-upload.tmp"
-
-          remote_env=$(printf 'PROJECT_DIRECTORY=%q COMPOSE_FILE=%q' \
-            "$PROJECT_DIRECTORY" \
-            "$COMPOSE_FILE")
-
-          ssh \
-            -i ~/.ssh/deploy_key \
-            -p "$SSH_PORT" \
-            -o StrictHostKeyChecking=yes \
-            "$SSH_USER@$SSH_HOST" \
-            "$remote_env bash -se" <<'REMOTE'
-          set -euo pipefail
-
-          if [ "${COMPOSE_FILE#/}" != "$COMPOSE_FILE" ]; then
-            COMPOSE_PATH="$COMPOSE_FILE"
-          else
-            COMPOSE_PATH="$PROJECT_DIRECTORY/$COMPOSE_FILE"
+          if [ "$BACKUP_ACTIVE_FILES" = "true" ]; then
+            for path in "$COMPOSE_PATH" "$PROJECT_DIRECTORY/compose.env" "$PROJECT_DIRECTORY/app.env"; do
+              if [ -f "$path" ]; then
+                cp -p "$path" "$path.prev"
+              fi
+            done
           fi
 
           mv "$PROJECT_DIRECTORY/.compose-upload.tmp" "$COMPOSE_PATH"
-          REMOTE
-
-      - name: compose.env와 app.env 업로드
-        env:
-          SSH_HOST: ${{ inputs.host }}
-          SSH_PORT: ${{ inputs.port }}
-          SSH_USER: ${{ inputs.user }}
-          PROJECT_DIRECTORY: ${{ inputs.project-directory }}
-          COMPOSE_ENV_FILE: ${{ steps.files.outputs.compose-env-file }}
-          RUNTIME_ENV_FILE: ${{ steps.files.outputs.runtime-env-file }}
-        run: |
-          set -euo pipefail
-
-          scp \
-            -i ~/.ssh/deploy_key \
-            -P "$SSH_PORT" \
-            -o StrictHostKeyChecking=yes \
-            "$COMPOSE_ENV_FILE" \
-            "$SSH_USER@$SSH_HOST:$PROJECT_DIRECTORY/compose.env.tmp"
-
-          scp \
-            -i ~/.ssh/deploy_key \
-            -P "$SSH_PORT" \
-            -o StrictHostKeyChecking=yes \
-            "$RUNTIME_ENV_FILE" \
-            "$SSH_USER@$SSH_HOST:$PROJECT_DIRECTORY/app.env.tmp"
-
-          remote_env=$(printf 'PROJECT_DIRECTORY=%q' "$PROJECT_DIRECTORY")
-
-          ssh \
-            -i ~/.ssh/deploy_key \
-            -p "$SSH_PORT" \
-            -o StrictHostKeyChecking=yes \
-            "$SSH_USER@$SSH_HOST" \
-            "$remote_env bash -se" <<'REMOTE'
-          set -euo pipefail
-          chmod 600 "$PROJECT_DIRECTORY/compose.env.tmp" "$PROJECT_DIRECTORY/app.env.tmp"
           mv "$PROJECT_DIRECTORY/compose.env.tmp" "$PROJECT_DIRECTORY/compose.env"
           mv "$PROJECT_DIRECTORY/app.env.tmp" "$PROJECT_DIRECTORY/app.env"
           chmod 600 "$PROJECT_DIRECTORY/compose.env" "$PROJECT_DIRECTORY/app.env"

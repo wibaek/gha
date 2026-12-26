@@ -166,16 +166,16 @@ jobs:
       - name: 배포 파일 준비
         id: files
         env:
+          COMPOSE_SOURCE_FILE: ${{ inputs.compose-file }}
           IMAGE_REFERENCE: ${{ inputs.image-reference }}
           RUNTIME_ENV: ${{ secrets.RUNTIME_ENV }}
         run: |
           set -euo pipefail
 
-          deploy_tmp_dir="$RUNNER_TEMP/compose-vps-deploy"
-          mkdir -p "$deploy_tmp_dir"
-
-          compose_env_file="$deploy_tmp_dir/compose.env"
-          runtime_env_file="$deploy_tmp_dir/app.env"
+          deploy_tmp_dir=$(mktemp -d "$RUNNER_TEMP/compose-vps-deploy.XXXXXXXX")
+          cp -- "$COMPOSE_SOURCE_FILE" "$deploy_tmp_dir/compose.yaml.tmp"
+          compose_env_file="$deploy_tmp_dir/compose.env.tmp"
+          runtime_env_file="$deploy_tmp_dir/app.env.tmp"
 
           if [ -z "$RUNTIME_ENV" ]; then
             echo "RUNTIME_ENV secret이 비어 있습니다."
@@ -187,8 +187,7 @@ jobs:
 
           chmod 600 "$compose_env_file" "$runtime_env_file"
 
-          echo "compose-env-file=$compose_env_file" >> "$GITHUB_OUTPUT"
-          echo "runtime-env-file=$runtime_env_file" >> "$GITHUB_OUTPUT"
+          echo "upload-dir=$deploy_tmp_dir" >> "$GITHUB_OUTPUT"
 
       - name: 서버 디렉터리 생성
         env:
@@ -206,73 +205,39 @@ jobs:
           mkdir -p "$REMOTE_DIR"
           REMOTE
 
-      - name: 기존 배포 파일 백업
-        if: ${{ inputs.backup-active-files }}
+      - name: Compose 파일과 환경 파일 업로드
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           REMOTE_DIR: ${{ inputs.remote-dir }}
-        run: |
-          set -euo pipefail
-
-          remote_env=$(printf 'REMOTE_DIR=%q' "$REMOTE_DIR")
-
-          ssh -i ~/.ssh/deploy_key "$VPS_USER@$VPS_HOST" "$remote_env bash -s" <<'REMOTE'
-          set -euo pipefail
-
-          for file in compose.yaml compose.env app.env; do
-            path="$REMOTE_DIR/$file"
-            if [ -f "$path" ]; then
-              cp -p "$path" "$path.prev"
-            fi
-          done
-          REMOTE
-
-      - name: compose.yaml 업로드
-        env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          REMOTE_DIR: ${{ inputs.remote-dir }}
-          COMPOSE_FILE: ${{ inputs.compose-file }}
-        run: |
-          set -euo pipefail
-
-          scp -i ~/.ssh/deploy_key \
-            "$COMPOSE_FILE" \
-            "$VPS_USER@$VPS_HOST:$REMOTE_DIR/compose.yaml.tmp"
-
-          remote_env=$(printf 'REMOTE_DIR=%q' "$REMOTE_DIR")
-
-          ssh -i ~/.ssh/deploy_key "$VPS_USER@$VPS_HOST" "$remote_env bash -s" <<'REMOTE'
-          set -euo pipefail
-
-          mv "$REMOTE_DIR/compose.yaml.tmp" "$REMOTE_DIR/compose.yaml"
-          REMOTE
-
-      - name: compose.env와 app.env 업로드
-        env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          REMOTE_DIR: ${{ inputs.remote-dir }}
-          COMPOSE_ENV_FILE: ${{ steps.files.outputs.compose-env-file }}
-          RUNTIME_ENV_FILE: ${{ steps.files.outputs.runtime-env-file }}
+          BACKUP_ACTIVE_FILES: ${{ inputs.backup-active-files }}
+          UPLOAD_DIR: ${{ steps.files.outputs.upload-dir }}
         run: |
           set -euo pipefail
 
           scp -p -i ~/.ssh/deploy_key \
-            "$COMPOSE_ENV_FILE" \
-            "$VPS_USER@$VPS_HOST:$REMOTE_DIR/compose.env.tmp"
+            "$UPLOAD_DIR/compose.yaml.tmp" \
+            "$UPLOAD_DIR/compose.env.tmp" \
+            "$UPLOAD_DIR/app.env.tmp" \
+            "$VPS_USER@$VPS_HOST:$REMOTE_DIR/"
 
-          scp -p -i ~/.ssh/deploy_key \
-            "$RUNTIME_ENV_FILE" \
-            "$VPS_USER@$VPS_HOST:$REMOTE_DIR/app.env.tmp"
-
-          remote_env=$(printf 'REMOTE_DIR=%q' "$REMOTE_DIR")
+          remote_env=$(printf 'BACKUP_ACTIVE_FILES=%q REMOTE_DIR=%q' "$BACKUP_ACTIVE_FILES" "$REMOTE_DIR")
 
           ssh -i ~/.ssh/deploy_key "$VPS_USER@$VPS_HOST" "$remote_env bash -s" <<'REMOTE'
           set -euo pipefail
 
           chmod 600 "$REMOTE_DIR/compose.env.tmp" "$REMOTE_DIR/app.env.tmp"
+
+          if [ "$BACKUP_ACTIVE_FILES" = "true" ]; then
+            for file in compose.yaml compose.env app.env; do
+              path="$REMOTE_DIR/$file"
+              if [ -f "$path" ]; then
+                cp -p "$path" "$path.prev"
+              fi
+            done
+          fi
+
+          mv "$REMOTE_DIR/compose.yaml.tmp" "$REMOTE_DIR/compose.yaml"
           mv "$REMOTE_DIR/compose.env.tmp" "$REMOTE_DIR/compose.env"
           mv "$REMOTE_DIR/app.env.tmp" "$REMOTE_DIR/app.env"
           chmod 600 "$REMOTE_DIR/compose.env" "$REMOTE_DIR/app.env"
