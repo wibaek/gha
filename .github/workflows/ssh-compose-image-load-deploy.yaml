@@ -367,21 +367,24 @@ jobs:
           echo "compose-env-file=$compose_env_file" >> "$GITHUB_OUTPUT"
           echo "runtime-env-file=$runtime_env_file" >> "$GITHUB_OUTPUT"
 
-      - name: 서버 project directory 준비
+      - name: 서버 project directory 준비 및 이미지 확인
+        id: prepare-server
         env:
           SSH_HOST: ${{ inputs.host }}
           SSH_PORT: ${{ inputs.port }}
           SSH_USER: ${{ inputs.user }}
+          LOCAL_IMAGE_REFERENCE: ${{ steps.local-image.outputs.reference }}
           PROJECT_DIRECTORY: ${{ inputs.project-directory }}
           COMPOSE_FILE: ${{ inputs.compose-file }}
         run: |
           set -euo pipefail
 
-          remote_env=$(printf 'PROJECT_DIRECTORY=%q COMPOSE_FILE=%q' \
+          remote_env=$(printf 'PROJECT_DIRECTORY=%q COMPOSE_FILE=%q LOCAL_IMAGE_REFERENCE=%q' \
             "$PROJECT_DIRECTORY" \
-            "$COMPOSE_FILE")
+            "$COMPOSE_FILE" \
+            "$LOCAL_IMAGE_REFERENCE")
 
-          ssh \
+          remote_image_id="$(ssh \
             -i ~/.ssh/deploy_key \
             -p "$SSH_PORT" \
             -o StrictHostKeyChecking=yes \
@@ -400,7 +403,18 @@ jobs:
           compose_dir="$(dirname "$COMPOSE_PATH")"
           mkdir -p "$compose_dir"
 
+          if image_id="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE_REFERENCE" 2>/dev/null)"; then
+            echo "$image_id"
+          fi
           REMOTE
+          )"
+
+          if [[ "$remote_image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            local_image_id="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE_REFERENCE")"
+            if [ "$local_image_id" = "$remote_image_id" ]; then
+              echo "reused-image-id=$local_image_id" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: 기존 배포 파일 백업
         if: ${{ inputs.backup-active-files }}
@@ -518,6 +532,7 @@ jobs:
           REMOTE
 
       - name: 이미지를 서버 Docker cache로 전송
+        if: ${{ steps.prepare-server.outputs.reused-image-id == '' }}
         env:
           SSH_HOST: ${{ inputs.host }}
           SSH_PORT: ${{ inputs.port }}
@@ -545,6 +560,7 @@ jobs:
           SERVICE: ${{ inputs.service }}
           IMAGE_REFERENCE: ${{ steps.local-image.outputs.reference }}
           IMAGE_TAG: ${{ steps.local-image.outputs.tag }}
+          REUSED_IMAGE_ID: ${{ steps.prepare-server.outputs.reused-image-id }}
           REMOVE_ORPHANS: ${{ inputs.remove-orphans }}
           PRE_DEPLOY_COMMAND: ${{ inputs.pre-deploy-command }}
           POST_DEPLOY_COMMAND: ${{ inputs.post-deploy-command }}
@@ -554,7 +570,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          remote_env=$(printf 'PROJECT_DIRECTORY=%q COMPOSE_FILE=%q COMPOSE_COMMAND=%q COMPOSE_PROFILES=%q SERVICE=%q IMAGE_REFERENCE=%q IMAGE_TAG=%q REMOVE_ORPHANS=%q PRE_DEPLOY_COMMAND=%q POST_DEPLOY_COMMAND=%q HEALTHCHECK_URL=%q HEALTHCHECK_TIMEOUT_SECONDS=%q HEALTHCHECK_INTERVAL_SECONDS=%q' \
+          remote_env=$(printf 'PROJECT_DIRECTORY=%q COMPOSE_FILE=%q COMPOSE_COMMAND=%q COMPOSE_PROFILES=%q SERVICE=%q IMAGE_REFERENCE=%q IMAGE_TAG=%q REUSED_IMAGE_ID=%q REMOVE_ORPHANS=%q PRE_DEPLOY_COMMAND=%q POST_DEPLOY_COMMAND=%q HEALTHCHECK_URL=%q HEALTHCHECK_TIMEOUT_SECONDS=%q HEALTHCHECK_INTERVAL_SECONDS=%q' \
             "$PROJECT_DIRECTORY" \
             "$COMPOSE_FILE" \
             "$COMPOSE_COMMAND" \
@@ -562,6 +578,7 @@ jobs:
             "$SERVICE" \
             "$IMAGE_REFERENCE" \
             "$IMAGE_TAG" \
+            "$REUSED_IMAGE_ID" \
             "$REMOVE_ORPHANS" \
             "$PRE_DEPLOY_COMMAND" \
             "$POST_DEPLOY_COMMAND" \
@@ -586,7 +603,11 @@ jobs:
           export IMAGE_REF="$IMAGE_REFERENCE"
           export IMAGE_TAG
 
-          docker image inspect "$IMAGE_REFERENCE" >/dev/null
+          image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE_REFERENCE")"
+          if [ -n "$REUSED_IMAGE_ID" ] && [ "$image_id" != "$REUSED_IMAGE_ID" ]; then
+            echo "재사용할 이미지가 변경되었습니다: $IMAGE_REFERENCE"
+            exit 1
+          fi
 
           if [ -n "$PRE_DEPLOY_COMMAND" ]; then
             bash -lc "$PRE_DEPLOY_COMMAND"
